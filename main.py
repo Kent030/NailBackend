@@ -39,7 +39,7 @@ def get_google_calendar_events(max_results=2500):
         today = datetime.now()
         first_day = today.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
         time_min_str = first_day.isoformat() + 'Z'
-        
+
         end_day = first_day + timedelta(days=90)
         time_max_str = end_day.isoformat() + 'Z'
 
@@ -51,15 +51,15 @@ def get_google_calendar_events(max_results=2500):
             singleEvents=True,
             orderBy='startTime'
         ).execute()
-        
+
         events = events_result.get('items', [])
         parsed_events = []
-        
+
         for event in events:
             summary = event.get('summary', '').strip()
             start_info = event['start']
             end_info = event['end']
-            
+
             if 'dateTime' in start_info:
                 start_dt = datetime.strptime(start_info['dateTime'][:19], "%Y-%m-%dT%H:%M:%S")
                 end_dt = datetime.strptime(end_info['dateTime'][:19], "%Y-%m-%dT%H:%M:%S")
@@ -68,7 +68,7 @@ def get_google_calendar_events(max_results=2500):
                 start_dt = datetime.strptime(start_info['date'], "%Y-%m-%d")
                 end_dt = datetime.strptime(end_info['date'], "%Y-%m-%d")
                 is_full_day = True
-            
+
             parsed_events.append({
                 "id": event['id'],
                 "summary": summary,
@@ -89,7 +89,7 @@ def update_google_calendar_event(event_id: str, new_summary: str, end_time: date
         event_obj = calendar_service.events().get(calendarId=CALENDAR_ID, eventId=event_id).execute()
         event_obj['summary'] = new_summary
         event_obj['description'] = description
-        
+
         if 'dateTime' in event_obj['end']:
             event_obj['end']['dateTime'] = end_time.strftime("%Y-%m-%dT%H:%M:%S+08:00")
             event_obj['end']['timeZone'] = 'Asia/Taipei'
@@ -103,21 +103,19 @@ def revert_google_calendar_event_by_id(event_id: str, start_time: datetime):
         return
     try:
         event_obj = calendar_service.events().get(calendarId=CALENDAR_ID, eventId=event_id).execute()
-        
+
         time_str = start_time.strftime("%H:%M")
         event_obj['summary'] = time_str
         event_obj['description'] = ""
-        
+
         default_end = start_time + timedelta(hours=1)
         if 'dateTime' in event_obj['end']:
             event_obj['end']['dateTime'] = default_end.strftime("%Y-%m-%dT%H:%M:%S+08:00")
             event_obj['end']['timeZone'] = 'Asia/Taipei'
-            
+
         calendar_service.events().update(calendarId=CALENDAR_ID, eventId=event_id, body=event_obj).execute()
     except Exception as e:
         print(f"精準恢復 Google 日曆失敗 (Event ID: {event_id}): {e}")
-        
-        # 如果用 ID 找不到 (可能被手動刪了)，退回舊版的安全模式，再試著用時間找一次
         revert_google_calendar_event_fallback(start_time)
 
 def revert_google_calendar_event_fallback(start_time: datetime):
@@ -126,9 +124,8 @@ def revert_google_calendar_event_fallback(start_time: datetime):
     try:
         events = get_google_calendar_events()
         for ge in events:
-            # 這裡加上一點寬容度，解決可能的小時差
             time_diff = abs((ge['start_time'] - start_time).total_seconds())
-            if time_diff < 60 and not ge['is_full_day']: # 時間差距在 1 分鐘內才算找到
+            if time_diff < 60 and not ge['is_full_day']:
                 event_id = ge['id']
                 event_obj = calendar_service.events().get(calendarId=CALENDAR_ID, eventId=event_id).execute()
                 time_str = start_time.strftime("%H:%M")
@@ -162,7 +159,6 @@ class BookingDB(Base):
     end_time = Column(DateTime)
     created_at = Column(DateTime, default=datetime.now)
     payment_status = Column(String, default="待匯款")
-    # ★ 新增：儲存 Google 日曆的事件 ID，用來精準打擊
     google_event_id = Column(String, nullable=True)
 
 class VipDB(Base):
@@ -171,13 +167,21 @@ class VipDB(Base):
     user_name = Column(String)
     user_phone = Column(String)
 
+# ★ 新增：熟客白名單資料表
+class RegularDB(Base):
+    __tablename__ = "regulars"
+    id = Column(Integer, primary_key=True, index=True)
+    user_name = Column(String, index=True)
+    user_phone = Column(String, nullable=True)
+    added_at = Column(DateTime, default=datetime.now)
+
 class ActionLogDB(Base):
     __tablename__ = "action_logs"
     id = Column(Integer, primary_key=True, index=True)
-    action_type = Column(String) 
+    action_type = Column(String)
     user_name = Column(String)
     user_phone = Column(String)
-    target_time = Column(DateTime) 
+    target_time = Column(DateTime)
     action_time = Column(DateTime, default=datetime.now)
     details = Column(String, nullable=True)
 
@@ -191,6 +195,14 @@ class BlacklistDB(Base):
 
 Base.metadata.create_all(bind=engine)
 
+def clean_vip_name(raw_name: str) -> str:
+    return raw_name.split("(")[0].split("（")[0].strip()
+
+def normalize_phone(raw_phone: Optional[str]) -> str:
+    if not raw_phone:
+        return ""
+    return re.sub(r'\D', '', raw_phone)
+
 def upgrade_db_schema():
     db = SessionLocal()
     queries = [
@@ -198,7 +210,7 @@ def upgrade_db_schema():
         "ALTER TABLE bookings ADD COLUMN IF NOT EXISTS remittance_last_5 VARCHAR;",
         "ALTER TABLE bookings ADD COLUMN IF NOT EXISTS created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP;",
         "ALTER TABLE bookings ADD COLUMN IF NOT EXISTS payment_status VARCHAR DEFAULT '待匯款';",
-        "ALTER TABLE bookings ADD COLUMN IF NOT EXISTS google_event_id VARCHAR;", # ★ 新增這個欄位
+        "ALTER TABLE bookings ADD COLUMN IF NOT EXISTS google_event_id VARCHAR;",
         "ALTER TABLE vips DROP CONSTRAINT IF EXISTS vips_user_phone_key;",
         "DROP INDEX IF EXISTS ix_vips_user_phone;",
         "ALTER TABLE blacklist DROP CONSTRAINT IF EXISTS blacklist_user_phone_key;",
@@ -212,7 +224,44 @@ def upgrade_db_schema():
             db.rollback()
     db.close()
 
+# ★ 首次啟用自動把資料庫既有的舊客與 VIP 帶入熟客白名單
+def seed_regulars_if_empty():
+    db = SessionLocal()
+    try:
+        if db.query(RegularDB).count() > 0:
+            return
+        reg_by_name = {}
+        for b in db.query(BookingDB).all():
+            c_name = clean_vip_name(b.user_name) if b.user_name else ""
+            c_phone = normalize_phone(b.user_phone) or None
+            if not c_name or c_name in ["VIP客戶", "美甲預約", "已被預約"]:
+                continue
+            if c_name not in reg_by_name:
+                reg_by_name[c_name] = c_phone
+            elif c_phone and not reg_by_name[c_name]:
+                reg_by_name[c_name] = c_phone
+
+        for v in db.query(VipDB).all():
+            c_name = clean_vip_name(v.user_name) if v.user_name else ""
+            c_phone = normalize_phone(v.user_phone) or None
+            if not c_name or c_name == "VIP客戶":
+                continue
+            if c_name not in reg_by_name:
+                reg_by_name[c_name] = c_phone
+            elif c_phone and not reg_by_name[c_name]:
+                reg_by_name[c_name] = c_phone
+
+        for name, phone in reg_by_name.items():
+            db.add(RegularDB(user_name=name, user_phone=phone))
+        db.commit()
+    except Exception as e:
+        print(f"初始化熟客白名單失敗: {e}")
+        db.rollback()
+    finally:
+        db.close()
+
 upgrade_db_schema()
+seed_regulars_if_empty()
 
 DEFAULT_DURATION = 120
 BUFFER_TIME = 15
@@ -229,12 +278,20 @@ class VipCreate(BaseModel):
     user_name: str
     user_phone: Optional[str] = None
 
+class RegularCreate(BaseModel):
+    user_name: str
+    user_phone: Optional[str] = None
+
+class RegularVerify(BaseModel):
+    user_name: str
+    user_phone: str
+
 class BlacklistCreate(BaseModel):
     user_name: Optional[str] = None
     user_phone: Optional[str] = None
     reason: Optional[str] = None
 
-app = FastAPI(title="單人美甲工作室 - 精準防誤殺版")
+app = FastAPI(title="單人美甲工作室 - 熟客白名單＋精準防誤殺版")
 
 app.add_middleware(
     CORSMiddleware,
@@ -252,20 +309,65 @@ def get_db():
         db.close()
 
 # --- 共用函式 ---
-def clean_vip_name(raw_name: str) -> str:
-    return raw_name.split("(")[0].strip()
+def extract_name_from_summary(summary: str) -> str:
+    s = summary.strip()
+    s = re.sub(r'^[vV]\s*', '', s)
+    s = re.sub(r'^\d{1,2}\s*[:：]\s*\d{2}\s*', '', s)
+    s = re.sub(r'^[vV]\s*', '', s)
+    s = re.split(r'[\(（]|末\s*5|09\d{2}|\$', s)[0].strip()
+    if s:
+        s = s.split()[0].strip()
+    s = re.sub(r'^[^\u4e00-\u9fa5a-zA-Z]+|[^\u4e00-\u9fa5a-zA-Z]+$', '', s)
+    return s
 
 def is_blacklisted(user_phone: str, user_name: str, db: Session) -> bool:
     clean_name = clean_vip_name(user_name) if user_name else ""
-    clean_phone = re.sub(r'\D', '', user_phone) if user_phone else ""
-    
+    clean_phone = normalize_phone(user_phone)
+
     bl_records = db.query(BlacklistDB).all()
     for b in bl_records:
         if b.user_name and clean_name and clean_vip_name(b.user_name) == clean_name:
             return True
-        if b.user_phone and clean_phone and b.user_phone == clean_phone:
+        if b.user_phone and clean_phone and normalize_phone(b.user_phone) == clean_phone:
             return True
     return False
+
+# ★ 熟客白名單驗證：核對姓名＋電話；若舊客尚未留電話，首次登入姓名吻合自動綁定電話
+def check_is_regular(user_phone: str, user_name: str, db: Session, auto_bind: bool = True) -> bool:
+    clean_name = clean_vip_name(user_name) if user_name else ""
+    clean_phone = normalize_phone(user_phone)
+    if not clean_name or not clean_phone:
+        return False
+
+    regulars = db.query(RegularDB).all()
+    for r in regulars:
+        r_name = clean_vip_name(r.user_name) if r.user_name else ""
+        r_phone = normalize_phone(r.user_phone)
+
+        if r_name == clean_name and r_phone == clean_phone:
+            return True
+
+        if r_name == clean_name and not r_phone:
+            if auto_bind:
+                r.user_phone = clean_phone
+                db.commit()
+            return True
+
+    return False
+
+def ensure_in_regulars(db: Session, raw_name: str, raw_phone: Optional[str]):
+    clean_name = clean_vip_name(raw_name) if raw_name else ""
+    clean_phone = normalize_phone(raw_phone) or None
+    if not clean_name or clean_name == "VIP客戶":
+        return
+    for r in db.query(RegularDB).all():
+        if clean_vip_name(r.user_name) == clean_name:
+            if clean_phone and not r.user_phone:
+                r.user_phone = clean_phone
+                db.commit()
+            return
+    db.add(RegularDB(user_name=clean_name, user_phone=clean_phone))
+    db.commit()
 
 def log_action(db: Session, action_type: str, name: str, phone: str, target_time: datetime, details: str = ""):
     try:
@@ -359,12 +461,11 @@ async def auto_cancel_unpaid_bookings():
             for b in expired_bookings:
                 target_start = b.start_time
                 target_event_id = b.google_event_id
-                
+
                 log_action(db, "系統取消", b.user_name, b.user_phone, b.start_time, "超過72小時未匯款自動取消")
                 db.delete(b)
                 db.commit()
-                
-                # ★ 使用精準取消
+
                 if target_event_id:
                     revert_google_calendar_event_by_id(target_event_id, target_start)
                 else:
@@ -381,7 +482,141 @@ async def startup_event():
 @app.get("/")
 @app.head("/")
 def read_root():
-    return {"message": "系統運行中：精準防誤刪機制已上線！"}
+    return {"message": "系統運行中：熟客白名單與精準防誤刪機制已上線！"}
+
+# ==========================================
+# ★ 熟客進站登入驗證 API
+# ==========================================
+@app.post("/api/verify-regular")
+def verify_regular(payload: RegularVerify, db: Session = Depends(get_db)):
+    user_name = clean_vip_name(payload.user_name)
+    user_phone = normalize_phone(payload.user_phone)
+
+    if not user_name or len(user_phone) < 8:
+        raise HTTPException(status_code=400, detail="請輸入正確的姓名與手機號碼！")
+
+    if is_blacklisted(user_phone, user_name, db):
+        raise HTTPException(status_code=403, detail="很抱歉，系統暫時無法接受您的預約，如有疑問請聯絡老闆。")
+
+    if not check_is_regular(user_phone, user_name, db, auto_bind=True):
+        raise HTTPException(
+            status_code=403,
+            detail="目前僅開放熟客預約喔！若您是新客或熟客介紹的朋友，請先私訊官方 LINE 詢問預約。"
+        )
+
+    is_vip = check_is_vip(user_phone, user_name, db)
+    return {
+        "allowed": True,
+        "user_name": user_name,
+        "user_phone": user_phone,
+        "is_vip": is_vip,
+        "message": f"歡迎回來，{user_name}！"
+    }
+
+# ==========================================
+# ★ 熟客白名單管理（老闆後台）
+# ==========================================
+@app.get("/api/admin/regulars")
+def get_regulars(pwd: str, db: Session = Depends(get_db)):
+    if pwd != BOSS_PWD: raise HTTPException(status_code=401)
+    regs = db.query(RegularDB).order_by(RegularDB.added_at.desc()).all()
+    return [
+        {
+            "id": r.id,
+            "user_name": r.user_name,
+            "user_phone": r.user_phone if r.user_phone else "尚未綁定（首次登入自動記錄）",
+            "has_phone": bool(r.user_phone),
+            "added_at": r.added_at.strftime("%Y/%m/%d") if r.added_at else ""
+        }
+        for r in regs
+    ]
+
+@app.post("/api/admin/regulars")
+def add_regular(item: RegularCreate, pwd: str, db: Session = Depends(get_db)):
+    if pwd != BOSS_PWD: raise HTTPException(status_code=401)
+    clean_name = clean_vip_name(item.user_name)
+    clean_phone = normalize_phone(item.user_phone) or None
+    if not clean_name:
+        raise HTTPException(status_code=400, detail="請填寫熟客姓名！")
+
+    for r in db.query(RegularDB).all():
+        if clean_vip_name(r.user_name) == clean_name:
+            if clean_phone and not r.user_phone:
+                r.user_phone = clean_phone
+                db.commit()
+                return {"message": f"熟客 {clean_name} 已存在，已為其補上手機號碼！"}
+            if not clean_phone or normalize_phone(r.user_phone) == clean_phone:
+                raise HTTPException(status_code=400, detail=f"{clean_name} 已經在熟客白名單中囉！")
+
+    db.add(RegularDB(user_name=clean_name, user_phone=clean_phone))
+    db.commit()
+    return {"message": f"已將 {clean_name} 加入熟客白名單！"}
+
+@app.delete("/api/admin/regulars/{reg_id}")
+def delete_regular(reg_id: int, pwd: str, db: Session = Depends(get_db)):
+    if pwd != BOSS_PWD: raise HTTPException(status_code=401)
+    r = db.query(RegularDB).filter(RegularDB.id == reg_id).first()
+    if not r: raise HTTPException(status_code=404)
+    db.delete(r)
+    db.commit()
+    return {"message": "已從熟客白名單移除"}
+
+@app.post("/api/sync-regulars")
+def sync_regulars_from_history(pwd: str, db: Session = Depends(get_db)):
+    if pwd != BOSS_PWD: raise HTTPException(status_code=401)
+    try:
+        existing_regs = db.query(RegularDB).all()
+        reg_by_name = {clean_vip_name(r.user_name): r for r in existing_regs if r.user_name}
+        added_count = 0
+        updated_count = 0
+
+        def upsert_regular(raw_name: str, raw_phone: Optional[str]):
+            nonlocal added_count, updated_count
+            c_name = clean_vip_name(raw_name) if raw_name else ""
+            c_phone = normalize_phone(raw_phone) or None
+            if not c_name or c_name in ["VIP客戶", "美甲預約", "已被預約", "可預約", "店休日", "休息"]:
+                return
+            if c_name in reg_by_name:
+                if c_phone and not reg_by_name[c_name].user_phone:
+                    reg_by_name[c_name].user_phone = c_phone
+                    updated_count += 1
+                return
+            new_r = RegularDB(user_name=c_name, user_phone=c_phone)
+            db.add(new_r)
+            reg_by_name[c_name] = new_r
+            added_count += 1
+
+        # 來源 1：歷史預約紀錄
+        for b in db.query(BookingDB).all():
+            upsert_regular(b.user_name, b.user_phone)
+
+        # 來源 2：VIP 名單
+        for v in db.query(VipDB).all():
+            upsert_regular(v.user_name, v.user_phone)
+
+        # 來源 3：過去一年 Google 日曆已被預約的行程
+        if calendar_service and CALENDAR_ID:
+            one_year_ago = (datetime.now() - timedelta(days=365)).isoformat() + 'Z'
+            events = calendar_service.events().list(
+                calendarId=CALENDAR_ID, timeMin=one_year_ago, maxResults=2500, singleEvents=True
+            ).execute().get('items', [])
+            for event in events:
+                if 'dateTime' not in event.get('start', {}):
+                    continue
+                summary = event.get('summary', '').strip()
+                desc = event.get('description', '')
+                if get_event_status(summary, None) != "BOOKED":
+                    continue
+                extracted_name = extract_name_from_summary(summary)
+                phone_match = re.search(r'09\d{2}[-\s]?\d{3}[-\s]?\d{3}', summary + " " + desc)
+                extracted_phone = phone_match.group(0) if phone_match else None
+                upsert_regular(extracted_name, extracted_phone)
+
+        db.commit()
+        return {"message": f"匯入完成！新增 {added_count} 位熟客，並補齊了 {updated_count} 位熟客的電話。"}
+    except Exception as e:
+        db.rollback()
+        raise HTTPException(status_code=500, detail=f"同步失敗：{str(e)}")
 
 @app.get("/check-vip/{phone}")
 def api_check_vip(phone: str, name: str = "VIP客戶", db: Session = Depends(get_db)):
@@ -417,6 +652,7 @@ def add_vip(vip: VipCreate, pwd: str, db: Session = Depends(get_db)):
                     clean_phone = re.sub(r'\D', '', vip.user_phone)
                     v.user_phone = clean_phone
                     db.commit()
+                    ensure_in_regulars(db, clean_name, clean_phone)
                     return {"message": f"此 VIP ({clean_name}) 已存在，已為其補上電話！"}
                 raise HTTPException(status_code=400, detail="此 VIP 名字已經存在名單中囉！")
         if vip.user_phone:
@@ -426,7 +662,10 @@ def add_vip(vip: VipCreate, pwd: str, db: Session = Depends(get_db)):
         new_vip = VipDB(user_name=clean_name, user_phone=clean_phone)
         db.add(new_vip)
         db.commit()
+        ensure_in_regulars(db, clean_name, clean_phone)
         return {"message": "新增 VIP 成功！"}
+    except HTTPException:
+        raise
     except Exception as e:
         db.rollback()
         raise HTTPException(status_code=500, detail=f"內部錯誤：{str(e)}")
@@ -475,6 +714,7 @@ def sync_vips_from_calendar(pwd: str, db: Session = Depends(get_db)):
                 if clean_phone and clean_phone in existing_phones: continue
                 db.add(VipDB(user_name=clean_name, user_phone=clean_phone))
                 db.commit()
+                ensure_in_regulars(db, clean_name, clean_phone)
                 existing_names.add(clean_name)
                 if clean_phone: existing_phones.add(clean_phone)
                 added_count += 1
@@ -544,7 +784,7 @@ def get_admin_bookings(pwd: str, db: Session = Depends(get_db)):
             "start_time_display": b.start_time.strftime("%m/%d %H:%M"),
             "created_at_display": b.created_at.strftime("%m/%d %H:%M"),
             "created_at": b.created_at.isoformat(), "payment_status": b.payment_status,
-            "google_event_id": b.google_event_id # 回傳以便除錯
+            "google_event_id": b.google_event_id
         })
     return res
 
@@ -565,7 +805,7 @@ def get_daily_schedule(date_str: str, db: Session = Depends(get_db)):
     if any(ge for ge in google_events if ge['start_time'].date() == target_date and ge['is_full_day']):
         return {"date": date_str, "slots": []}
     schedule_result = []
-    
+
     tz_taipei = pytz.timezone('Asia/Taipei')
     now_taipei = datetime.now(tz_taipei).replace(tzinfo=None)
 
@@ -607,81 +847,84 @@ def get_all_bookings(db: Session = Depends(get_db)):
 
 @app.post("/bookings")
 def create_booking(booking: BookingCreate, db: Session = Depends(get_db)):
-    user_phone = booking.user_phone.strip()
-    
-    if is_blacklisted(user_phone, booking.user_name, db):
-        log_action(db, "拒絕預約", booking.user_name, user_phone, booking.start_time, "觸發黑名單攔截")
+    user_phone = normalize_phone(booking.user_phone)
+    user_name = clean_vip_name(booking.user_name)
+
+    if is_blacklisted(user_phone, user_name, db):
+        log_action(db, "拒絕預約", user_name, user_phone, booking.start_time, "觸發黑名單攔截")
         raise HTTPException(status_code=403, detail="很抱歉，系統暫時無法接受您的預約，如有疑問請聯絡老闆。")
+
+    # ★ 後端熟客白名單檢查
+    if not check_is_regular(user_phone, user_name, db, auto_bind=True):
+        log_action(db, "拒絕預約", user_name, user_phone, booking.start_time, "非熟客白名單攔截")
+        raise HTTPException(status_code=403, detail="目前僅開放熟客預約喔！若您是新客或熟客介紹的朋友，請先私訊官方 LINE 詢問預約。")
 
     booking_start_time = booking.start_time.replace(tzinfo=None)
     time_str = booking_start_time.strftime("%H:%M")
-    
-    is_vip = check_is_vip(user_phone, booking.user_name, db)
+
+    is_vip = check_is_vip(user_phone, user_name, db)
     now = datetime.now()
     if now.month == 12: max_year, max_month = now.year + 1, 1
     else: max_year, max_month = now.year, now.month + 1
     max_allowed_date = datetime(max_year, max_month, calendar.monthrange(max_year, max_month)[1], 23, 59, 59)
-    
+
     if booking_start_time > max_allowed_date and not is_vip:
         raise HTTPException(status_code=400, detail=f"目前僅開放預約至 {max_month} 月底喔！後續月份將於日後陸續開放，敬請見諒。")
-        
+
     google_events = get_google_calendar_events()
     target_event = next((ge for ge in google_events if ge['start_time'] == booking_start_time and not ge['is_full_day']), None)
-    
+
     if not target_event:
         raise HTTPException(status_code=400, detail="這個時段尚未開放，或剛剛被取消囉！請重新整理頁面。")
-        
+
     current_status = get_event_status(target_event['summary'], target_event['start_time'])
-    
+
     if current_status != "OPEN":
         raise HTTPException(status_code=400, detail="太可惜了！這個時段剛剛被其他客人搶先一步預約走了，請重新選擇其他時段喔！")
-    
+
     target_event_id = target_event['id']
-    
+
     calculated_end_time = booking_start_time + timedelta(minutes=(DEFAULT_DURATION + BUFFER_TIME))
     initial_payment_status = "待對帳" if re.search(r'\d{3,}', booking.remittance_last_5) else "待匯款"
 
-    # ★ 建立預約時，一併存入 target_event_id
     new_booking = BookingDB(
-        user_name=booking.user_name, user_phone=user_phone, service_name="美甲預約",
+        user_name=user_name, user_phone=user_phone, service_name="美甲預約",
         service_type=booking.service_type, remittance_last_5=booking.remittance_last_5,
         start_time=booking_start_time, end_time=calculated_end_time,
         created_at=datetime.now(), payment_status=initial_payment_status,
-        google_event_id=target_event_id 
+        google_event_id=target_event_id
     )
     db.add(new_booking)
     db.commit()
     db.refresh(new_booking)
 
     vip_prefix = "V " if is_vip else ""
-    new_summary = f"{vip_prefix}{time_str} {booking.user_name} ({booking.service_type}) 末5:{booking.remittance_last_5}"
+    new_summary = f"{vip_prefix}{time_str} {user_name} ({booking.service_type}) 末5:{booking.remittance_last_5}"
     new_description = f"📱 聯絡電話：{user_phone}\n💅 預約部位：{booking.service_type}\n💰 匯款末五碼：{booking.remittance_last_5}\n👑 VIP 客戶：{'是' if is_vip else '否'}\n⏳ 系統自動保留時間：{DEFAULT_DURATION} 分鐘"
     update_google_calendar_event(target_event_id, new_summary, calculated_end_time, new_description)
-    
-    log_action(db, "預約", booking.user_name, user_phone, booking_start_time, f"部位:{booking.service_type}, 末5碼:{booking.remittance_last_5}")
-    
+
+    log_action(db, "預約", user_name, user_phone, booking_start_time, f"部位:{booking.service_type}, 末5碼:{booking.remittance_last_5}")
+
     return {"message": "預約成功！", "booking_id": new_booking.id}
 
 @app.delete("/bookings/{booking_id}")
 def delete_booking(booking_id: int, db: Session = Depends(get_db)):
     booking_to_delete = db.query(BookingDB).filter(BookingDB.id == booking_id).first()
     if not booking_to_delete: raise HTTPException(status_code=404)
-    
+
     target_start_time = booking_to_delete.start_time
-    target_event_id = booking_to_delete.google_event_id # ★ 拿出身分證號碼
-    
+    target_event_id = booking_to_delete.google_event_id
+
     log_action(db, "取消", booking_to_delete.user_name, booking_to_delete.user_phone, target_start_time, "客人手動取消預約")
-    
+
     db.delete(booking_to_delete)
     db.commit()
-    
-    # ★ 精準打擊：優先用 ID 取消，真的找不到才用時間找
+
     if target_event_id:
         revert_google_calendar_event_by_id(target_event_id, target_start_time)
     else:
-        # 這是為了相容「系統更新前就存在的舊預約」
         revert_google_calendar_event_fallback(target_start_time)
-        
+
     return {"message": "成功取消預約！"}
 
 if __name__ == "__main__":
