@@ -167,7 +167,6 @@ class VipDB(Base):
     user_name = Column(String)
     user_phone = Column(String)
 
-# ★ 新增：熟客白名單資料表
 class RegularDB(Base):
     __tablename__ = "regulars"
     id = Column(Integer, primary_key=True, index=True)
@@ -195,6 +194,24 @@ class BlacklistDB(Base):
 
 Base.metadata.create_all(bind=engine)
 
+# ==========================================
+# ★ 名稱清理與別名比對規則
+# ==========================================
+SERVICE_AND_NOTE_KEYWORDS = [
+    "已付訂金", "已付訂", "已匯款", "已匯", "已付", "未付訂", "未匯款", "未付", "付訂金", "付訂", "訂金", "稍候", "稍後",
+    "手部足部", "手足保養", "手部保養", "足部保養", "手部光療", "足部光療", "手部凝膠", "足部凝膠",
+    "私密處除毛", "臉部保養", "臉部除毛", "全身除毛", "熱蠟除毛",
+    "手+足", "手＋足", "手足", "手部", "足部", "臉部", "私密處", "腋下", "小腿", "大腿", "手臂", "背部",
+    "卸甲續作", "純卸甲", "卸甲", "延甲", "延長", "補甲", "單色", "造型", "保養", "美甲", "美睫", "霧眉", "除毛", "熱蠟", "角蛋白", "光療", "凝膠",
+    "新客", "熟客", "介紹", "取消", "改期"
+]
+
+IGNORED_NON_CLIENT_NAMES = {
+    "VIP客戶", "美甲預約", "已被預約", "可預約", "店休日", "休息", "公休", "店休", "休假"
+}
+
+MASK_CHARS = r'[Oo0○〇◯Xx\*？\?]'
+
 def clean_vip_name(raw_name: str) -> str:
     return raw_name.split("(")[0].split("（")[0].strip()
 
@@ -202,6 +219,57 @@ def normalize_phone(raw_phone: Optional[str]) -> str:
     if not raw_phone:
         return ""
     return re.sub(r'\D', '', raw_phone)
+
+def extract_name_from_summary(summary: str) -> str:
+    if not summary:
+        return ""
+    s = summary.strip()
+    # 1. 去掉開頭時間與 v/b 標記
+    s = re.sub(r'^[vVbB]\s+', '', s)
+    s = re.sub(r'^\d{1,2}\s*[:：]\s*\d{2}\s*', '', s)
+    s = re.sub(r'^[vVbB]\s+', '', s)
+    # 2. 去掉括號、末5碼、電話、金額之後的內容
+    s = re.split(r'[\(（]|末\s*5|09\d{2}|\$', s)[0].strip()
+    # 3. 處理空白分隔（保留雙字純英文名如 Amy Lin，其餘取第一段）
+    parts = s.split()
+    if len(parts) > 1:
+        if re.fullmatch(r'[a-zA-Z]+', parts[0]) and re.fullmatch(r'[a-zA-Z]+', parts[1]):
+            s = parts[0] + " " + parts[1]
+        else:
+            s = parts[0]
+    # 4. 去掉緊接中文字前的單一英文字母代號（如 b李采潔、v柳芷庭、V欣潔）
+    s = re.sub(r'^[a-zA-Z](?=[\u4e00-\u9fa5])', '', s)
+    # 5. 反覆去掉尾巴黏著的人數（三位/2位/+1）與服務部位／付款狀態
+    kw_pattern = '|'.join(re.escape(k) for k in sorted(SERVICE_AND_NOTE_KEYWORDS, key=len, reverse=True))
+    while True:
+        prev = s
+        s = re.sub(r'([一二兩三四五六七八九十\d]+[位人組]|\+\d+)$', '', s).strip()
+        s = re.sub(rf'({kw_pattern})$', '', s).strip()
+        s = re.sub(r'[^\u4e00-\u9fa5a-zA-Z0-9○〇◯]+$', '', s).strip()
+        if s == prev:
+            break
+    # 6. 去掉開頭雜訊符號
+    s = re.sub(r'^[^\u4e00-\u9fa5a-zA-Z]+', '', s).strip()
+    return s
+
+def single_alias_matches(alias: str, input_name: str) -> bool:
+    a = alias.strip()
+    inp = input_name.strip()
+    if not a or not inp:
+        return False
+    if a.lower() == inp.lower():
+        return True
+    # 含中文字且有遮罩字元（如 伍O萱、陳XX）時，將遮罩字元視為任意 1 字
+    if re.search(r'[\u4e00-\u9fa5]', a) and re.search(MASK_CHARS, a):
+        parts = re.split(MASK_CHARS, a)
+        pattern = '^' + '.'.join(re.escape(p) for p in parts) + '$'
+        if re.fullmatch(pattern, inp, flags=re.IGNORECASE):
+            return True
+    return False
+
+def name_matches_regular(db_name: str, input_name: str) -> bool:
+    aliases = [x.strip() for x in re.split(r'[/／,，、]+', db_name or '') if x.strip()]
+    return any(single_alias_matches(a, input_name) for a in aliases)
 
 def upgrade_db_schema():
     db = SessionLocal()
@@ -230,28 +298,30 @@ def seed_regulars_if_empty():
     try:
         if db.query(RegularDB).count() > 0:
             return
-        reg_by_name = {}
+        reg_by_key = {}
         for b in db.query(BookingDB).all():
-            c_name = clean_vip_name(b.user_name) if b.user_name else ""
+            c_name = extract_name_from_summary(b.user_name)
             c_phone = normalize_phone(b.user_phone) or None
-            if not c_name or c_name in ["VIP客戶", "美甲預約", "已被預約"]:
+            if not c_name or c_name in IGNORED_NON_CLIENT_NAMES:
                 continue
-            if c_name not in reg_by_name:
-                reg_by_name[c_name] = c_phone
-            elif c_phone and not reg_by_name[c_name]:
-                reg_by_name[c_name] = c_phone
+            key = c_name.lower()
+            if key not in reg_by_key:
+                reg_by_key[key] = (c_name, c_phone)
+            elif c_phone and not reg_by_key[key][1]:
+                reg_by_key[key] = (reg_by_key[key][0], c_phone)
 
         for v in db.query(VipDB).all():
-            c_name = clean_vip_name(v.user_name) if v.user_name else ""
+            c_name = extract_name_from_summary(v.user_name)
             c_phone = normalize_phone(v.user_phone) or None
-            if not c_name or c_name == "VIP客戶":
+            if not c_name or c_name in IGNORED_NON_CLIENT_NAMES:
                 continue
-            if c_name not in reg_by_name:
-                reg_by_name[c_name] = c_phone
-            elif c_phone and not reg_by_name[c_name]:
-                reg_by_name[c_name] = c_phone
+            key = c_name.lower()
+            if key not in reg_by_key:
+                reg_by_key[key] = (c_name, c_phone)
+            elif c_phone and not reg_by_key[key][1]:
+                reg_by_key[key] = (reg_by_key[key][0], c_phone)
 
-        for name, phone in reg_by_name.items():
+        for name, phone in reg_by_key.values():
             db.add(RegularDB(user_name=name, user_phone=phone))
         db.commit()
     except Exception as e:
@@ -282,6 +352,10 @@ class RegularCreate(BaseModel):
     user_name: str
     user_phone: Optional[str] = None
 
+class RegularUpdate(BaseModel):
+    user_name: str
+    user_phone: Optional[str] = None
+
 class RegularVerify(BaseModel):
     user_name: str
     user_phone: str
@@ -309,30 +383,19 @@ def get_db():
         db.close()
 
 # --- 共用函式 ---
-def extract_name_from_summary(summary: str) -> str:
-    s = summary.strip()
-    s = re.sub(r'^[vV]\s*', '', s)
-    s = re.sub(r'^\d{1,2}\s*[:：]\s*\d{2}\s*', '', s)
-    s = re.sub(r'^[vV]\s*', '', s)
-    s = re.split(r'[\(（]|末\s*5|09\d{2}|\$', s)[0].strip()
-    if s:
-        s = s.split()[0].strip()
-    s = re.sub(r'^[^\u4e00-\u9fa5a-zA-Z]+|[^\u4e00-\u9fa5a-zA-Z]+$', '', s)
-    return s
-
 def is_blacklisted(user_phone: str, user_name: str, db: Session) -> bool:
     clean_name = clean_vip_name(user_name) if user_name else ""
     clean_phone = normalize_phone(user_phone)
 
     bl_records = db.query(BlacklistDB).all()
     for b in bl_records:
-        if b.user_name and clean_name and clean_vip_name(b.user_name) == clean_name:
+        if b.user_name and clean_name and clean_vip_name(b.user_name).lower() == clean_name.lower():
             return True
         if b.user_phone and clean_phone and normalize_phone(b.user_phone) == clean_phone:
             return True
     return False
 
-# ★ 熟客白名單驗證：核對姓名＋電話；若舊客尚未留電話，首次登入姓名吻合自動綁定電話
+# ★ 熟客白名單驗證：支援 `/` 別名、英文不分大小寫、遮罩名（如 伍O萱）與首次登入自動綁定
 def check_is_regular(user_phone: str, user_name: str, db: Session, auto_bind: bool = True) -> bool:
     clean_name = clean_vip_name(user_name) if user_name else ""
     clean_phone = normalize_phone(user_phone)
@@ -341,27 +404,37 @@ def check_is_regular(user_phone: str, user_name: str, db: Session, auto_bind: bo
 
     regulars = db.query(RegularDB).all()
     for r in regulars:
-        r_name = clean_vip_name(r.user_name) if r.user_name else ""
+        if not r.user_name:
+            continue
         r_phone = normalize_phone(r.user_phone)
 
-        if r_name == clean_name and r_phone == clean_phone:
-            return True
+        if name_matches_regular(r.user_name, clean_name):
+            if r_phone and r_phone == clean_phone:
+                if auto_bind:
+                    existing_aliases = [x.strip().lower() for x in re.split(r'[/／,，、]+', r.user_name) if x.strip()]
+                    if clean_name.lower() not in existing_aliases:
+                        r.user_name = f"{r.user_name}/{clean_name}"
+                        db.commit()
+                return True
 
-        if r_name == clean_name and not r_phone:
-            if auto_bind:
-                r.user_phone = clean_phone
-                db.commit()
-            return True
+            if not r_phone:
+                if auto_bind:
+                    r.user_phone = clean_phone
+                    existing_aliases = [x.strip().lower() for x in re.split(r'[/／,，、]+', r.user_name) if x.strip()]
+                    if clean_name.lower() not in existing_aliases:
+                        r.user_name = f"{r.user_name}/{clean_name}"
+                    db.commit()
+                return True
 
     return False
 
 def ensure_in_regulars(db: Session, raw_name: str, raw_phone: Optional[str]):
-    clean_name = clean_vip_name(raw_name) if raw_name else ""
+    clean_name = extract_name_from_summary(raw_name)
     clean_phone = normalize_phone(raw_phone) or None
-    if not clean_name or clean_name == "VIP客戶":
+    if not clean_name or clean_name in IGNORED_NON_CLIENT_NAMES:
         return
     for r in db.query(RegularDB).all():
-        if clean_vip_name(r.user_name) == clean_name:
+        if name_matches_regular(r.user_name, clean_name):
             if clean_phone and not r.user_phone:
                 r.user_phone = clean_phone
                 db.commit()
@@ -401,7 +474,7 @@ def check_is_vip(user_phone: str, user_name: str, db: Session) -> bool:
     if cleaned_input_name != "VIP客戶":
         all_vips = db.query(VipDB).all()
         for vip in all_vips:
-            if clean_vip_name(vip.user_name) == cleaned_input_name:
+            if clean_vip_name(vip.user_name).lower() == cleaned_input_name.lower():
                 if not vip.user_phone and user_phone:
                     vip.user_phone = user_phone
                     db.commit()
@@ -540,7 +613,7 @@ def add_regular(item: RegularCreate, pwd: str, db: Session = Depends(get_db)):
         raise HTTPException(status_code=400, detail="請填寫熟客姓名！")
 
     for r in db.query(RegularDB).all():
-        if clean_vip_name(r.user_name) == clean_name:
+        if clean_vip_name(r.user_name).lower() == clean_name.lower():
             if clean_phone and not r.user_phone:
                 r.user_phone = clean_phone
                 db.commit()
@@ -551,6 +624,23 @@ def add_regular(item: RegularCreate, pwd: str, db: Session = Depends(get_db)):
     db.add(RegularDB(user_name=clean_name, user_phone=clean_phone))
     db.commit()
     return {"message": f"已將 {clean_name} 加入熟客白名單！"}
+
+# ★ 新增：老闆手動編輯熟客姓名／別名（如 除毛師/林小美）或手機號碼
+@app.put("/api/admin/regulars/{reg_id}")
+def update_regular(reg_id: int, item: RegularUpdate, pwd: str, db: Session = Depends(get_db)):
+    if pwd != BOSS_PWD: raise HTTPException(status_code=401)
+    r = db.query(RegularDB).filter(RegularDB.id == reg_id).first()
+    if not r: raise HTTPException(status_code=404, detail="找不到此熟客紀錄")
+
+    new_name = clean_vip_name(item.user_name)
+    new_phone = normalize_phone(item.user_phone) or None
+    if not new_name:
+        raise HTTPException(status_code=400, detail="姓名不可為空白！")
+
+    r.user_name = new_name
+    r.user_phone = new_phone
+    db.commit()
+    return {"message": f"已更新為「{new_name}」！"}
 
 @app.delete("/api/admin/regulars/{reg_id}")
 def delete_regular(reg_id: int, pwd: str, db: Session = Depends(get_db)):
@@ -565,25 +655,57 @@ def delete_regular(reg_id: int, pwd: str, db: Session = Depends(get_db)):
 def sync_regulars_from_history(pwd: str, db: Session = Depends(get_db)):
     if pwd != BOSS_PWD: raise HTTPException(status_code=401)
     try:
-        existing_regs = db.query(RegularDB).all()
-        reg_by_name = {clean_vip_name(r.user_name): r for r in existing_regs if r.user_name}
+        # ★ 步驟 1：先自動清理並去重「既有名單」，同時保留手動設定的 `/` 別名
+        existing_regs = db.query(RegularDB).order_by(RegularDB.id.asc()).all()
+        reg_by_key = {}
+        cleaned_count = 0
         added_count = 0
         updated_count = 0
 
+        for r in existing_regs:
+            raw_aliases = [x.strip() for x in re.split(r'[/／,，、]+', r.user_name or '') if x.strip()]
+            cleaned_aliases = []
+            for a in raw_aliases:
+                ca = extract_name_from_summary(a)
+                if ca and ca not in IGNORED_NON_CLIENT_NAMES and ca.lower() not in [x.lower() for x in cleaned_aliases]:
+                    cleaned_aliases.append(ca)
+
+            r_phone = normalize_phone(r.user_phone) or None
+            if not cleaned_aliases:
+                db.delete(r)
+                cleaned_count += 1
+                continue
+
+            matched_record = next((reg_by_key[a.lower()] for a in cleaned_aliases if a.lower() in reg_by_key), None)
+            if matched_record:
+                if r_phone and not matched_record.user_phone:
+                    matched_record.user_phone = r_phone
+                    updated_count += 1
+                db.delete(r)
+                cleaned_count += 1
+            else:
+                new_joined = "/".join(cleaned_aliases)
+                if r.user_name != new_joined:
+                    r.user_name = new_joined
+                    cleaned_count += 1
+                for a in cleaned_aliases:
+                    reg_by_key[a.lower()] = r
+
         def upsert_regular(raw_name: str, raw_phone: Optional[str]):
             nonlocal added_count, updated_count
-            c_name = clean_vip_name(raw_name) if raw_name else ""
+            c_name = extract_name_from_summary(raw_name)
             c_phone = normalize_phone(raw_phone) or None
-            if not c_name or c_name in ["VIP客戶", "美甲預約", "已被預約", "可預約", "店休日", "休息"]:
+            if not c_name or c_name in IGNORED_NON_CLIENT_NAMES:
                 return
-            if c_name in reg_by_name:
-                if c_phone and not reg_by_name[c_name].user_phone:
-                    reg_by_name[c_name].user_phone = c_phone
+            key = c_name.lower()
+            if key in reg_by_key:
+                if c_phone and not reg_by_key[key].user_phone:
+                    reg_by_key[key].user_phone = c_phone
                     updated_count += 1
                 return
             new_r = RegularDB(user_name=c_name, user_phone=c_phone)
             db.add(new_r)
-            reg_by_name[c_name] = new_r
+            reg_by_key[key] = new_r
             added_count += 1
 
         # 來源 1：歷史預約紀錄
@@ -613,7 +735,7 @@ def sync_regulars_from_history(pwd: str, db: Session = Depends(get_db)):
                 upsert_regular(extracted_name, extracted_phone)
 
         db.commit()
-        return {"message": f"匯入完成！新增 {added_count} 位熟客，並補齊了 {updated_count} 位熟客的電話。"}
+        return {"message": f"整理與匯入完成！自動清理了 {cleaned_count} 筆雜訊／重複、新增 {added_count} 位熟客、補齊 {updated_count} 筆電話。"}
     except Exception as e:
         db.rollback()
         raise HTTPException(status_code=500, detail=f"同步失敗：{str(e)}")
@@ -647,7 +769,7 @@ def add_vip(vip: VipCreate, pwd: str, db: Session = Depends(get_db)):
     try:
         existing_by_name = db.query(VipDB).all()
         for v in existing_by_name:
-            if clean_vip_name(v.user_name) == clean_name:
+            if clean_vip_name(v.user_name).lower() == clean_name.lower():
                 if vip.user_phone and not v.user_phone:
                     clean_phone = re.sub(r'\D', '', vip.user_phone)
                     v.user_phone = clean_phone
@@ -677,7 +799,7 @@ def delete_vip(name: str, pwd: str, db: Session = Depends(get_db)):
     all_vips = db.query(VipDB).all()
     deleted = False
     for v in all_vips:
-        if clean_vip_name(v.user_name) == target_name:
+        if clean_vip_name(v.user_name).lower() == target_name.lower():
             db.delete(v)
             deleted = True
     if not deleted: raise HTTPException(status_code=404)
@@ -693,18 +815,17 @@ def sync_vips_from_calendar(pwd: str, db: Session = Depends(get_db)):
         events = calendar_service.events().list(calendarId=CALENDAR_ID, timeMin=one_year_ago, maxResults=2000, singleEvents=True).execute().get('items', [])
         added_count = 0
         all_db_vips = db.query(VipDB).all()
-        existing_names = {clean_vip_name(v.user_name) for v in all_db_vips}
+        existing_names = {clean_vip_name(v.user_name).lower() for v in all_db_vips}
         existing_phones = {v.user_phone for v in all_db_vips if v.user_phone}
         for event in events:
             summary = event.get('summary', '').strip()
             desc = event.get('description', '')
             if re.search(r'(^|\s|\d)[vV]([\s\d\u4e00-\u9fa5]|$)', summary):
-                name_match = re.search(r'[vV]\s*([^\d\(\)\-\s]+)', summary)
-                clean_name = clean_vip_name(name_match.group(1).strip() if name_match else "VIP客戶")
-                if clean_name == "VIP客戶" or clean_name == "": continue
+                clean_name = extract_name_from_summary(summary)
+                if not clean_name or clean_name in IGNORED_NON_CLIENT_NAMES: continue
                 phone_match = re.search(r'09\d{2}[-\s]?\d{3}[-\s]?\d{3}', summary + " " + desc)
                 clean_phone = re.sub(r'\D', '', phone_match.group(0)) if phone_match else None
-                if clean_name in existing_names:
+                if clean_name.lower() in existing_names:
                     if clean_phone and clean_phone not in existing_phones:
                         target_vip = db.query(VipDB).filter(VipDB.user_name.like(f"{clean_name}%")).first()
                         if target_vip and not target_vip.user_phone:
@@ -715,7 +836,7 @@ def sync_vips_from_calendar(pwd: str, db: Session = Depends(get_db)):
                 db.add(VipDB(user_name=clean_name, user_phone=clean_phone))
                 db.commit()
                 ensure_in_regulars(db, clean_name, clean_phone)
-                existing_names.add(clean_name)
+                existing_names.add(clean_name.lower())
                 if clean_phone: existing_phones.add(clean_phone)
                 added_count += 1
         return {"message": f"同步完成！自動清理並新增了 {added_count} 位全新 VIP。"}
